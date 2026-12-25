@@ -11,24 +11,21 @@ from torch import nn
 from torch.nn.utils import prune
 from torch.utils.data import DataLoader, Subset
 
+epochs = 10
+lr = 1e-3
+
 
 def set_seed(seed=0):
     random.seed(seed)
     os.environ["PYTHONHASHSEED"] = str(seed)
     np.random.seed(seed)
-
     torch.manual_seed(seed)
-
-    if torch.backends.mps.is_available():
-        torch.mps.manual_seed(seed)
-
     torch.use_deterministic_algorithms(True, warn_only=True)
 
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--seed", type=int, required=True)
-parser.add_argument("--prune", action="store_true")
-parser.add_argument("--adaptive", action="store_true")
+parser.add_argument("--prune", type=int, required=True)
 args = parser.parse_args()
 
 
@@ -57,28 +54,23 @@ test_loader = DataLoader(test_set, batch_size=256, shuffle=False)
 class SNN_2L(nn.Module):
     def __init__(self, in_features, hidden_features, out_features):
         super().__init__()
+        self.hidden = hidden_features
         self.fc1 = prune.l1_unstructured(
             nn.Linear(in_features, hidden_features, bias=False),
             name="weight",
-            amount=int(args.prune) * 0.8,
+            amount=args.prune / 100,
         )
         self.lif1 = snn.Leaky(
             beta=0.96,
-            threshold=1.0,
+            threshold=torch.ones(hidden_features),  # pyright: ignore
             reset_mechanism="zero",
-            learn_threshold=args.adaptive,
         )
         self.fc2 = prune.l1_unstructured(
             nn.Linear(hidden_features, out_features, bias=False),
             name="weight",
-            amount=int(args.prune) * 0.8,
+            amount=args.prune / 100,
         )
-        self.lif2 = snn.Leaky(
-            beta=0.96,
-            threshold=1e9,
-            reset_mechanism="none",
-            learn_threshold=args.adaptive,
-        )
+        self.lif2 = snn.Leaky(beta=0.96, threshold=1e9, reset_mechanism="none")
 
         self.mem1, self.mem2 = None, None
 
@@ -94,16 +86,20 @@ class SNN_2L(nn.Module):
         cur2 = self.fc2(spk1)
         _, self.mem2 = self.lif2(cur2)
 
-        return self.mem2.clone()
+        return spk1, self.mem2.clone()
 
     def forward(self, x):
         predictions = []
+        spikes = []
 
         for sample in range(x.shape[0]):
-            predictions.append(self.single_forward(x[sample, ...]))
+            spk, mem = self.single_forward(x[sample, ...])
+            predictions.append(mem)
+            spikes.append(spk)
 
         predictions = torch.stack(predictions)
-        return predictions
+        spikes = torch.stack(spikes)
+        return predictions, spikes
 
 
 def train_loop(dataloader, model, loss_fn, optimizer):
@@ -112,7 +108,7 @@ def train_loop(dataloader, model, loss_fn, optimizer):
     for batch, (X, y) in enumerate(dataloader):
         X, y = X.to(device), y.to(device)
         model.reset()
-        pred = model(X)
+        pred, _ = model(X)
         loss = loss_fn(pred, y)
 
         loss.backward()
@@ -123,44 +119,69 @@ def train_loop(dataloader, model, loss_fn, optimizer):
             print(f"Trained: {batch * 256 / size * 100:.2f}%")
 
 
-def test_loop(dataloader, model, loss_fn):
+def test_loop(dataloader, model, loss_fn, target_rate, adapt, adapt_lr=0.1):
     model.eval()
-    all_preds, all_targets = [], []
+    model.reset()
+    original = model.lif1.threshold.clone()
+    preds, targets = [], []
 
     with torch.no_grad():
         for X, y in dataloader:
             X, y = X.to(device), y.to(device)
-            pred = model(X)
-            all_preds.append(pred.cpu())
-            all_targets.append(y.cpu())
+            pred, spk = model(X)
+            preds.append(pred.cpu())
+            targets.append(y.cpu())
 
-    preds = torch.cat(all_preds, dim=0)
-    targets = torch.cat(all_targets, dim=0)
+            if adapt:
+                rate = spk.mean(dim=0)
+                model.lif1.threshold += adapt_lr * (rate - target_rate)
+                model.lif1.threshold.clamp_(0.5, 2.0)
 
-    final_r2 = r2_score(targets.numpy(), preds.numpy(), multioutput="uniform_average")
-    print(f"R2: {final_r2:.4f}")
-    return final_r2
+    model.lif1.threshold.copy_(original)
+    preds = torch.cat(preds, dim=0)
+    targets = torch.cat(targets, dim=0)
+
+    return r2_score(targets.numpy(), preds.numpy(), multioutput="uniform_average")
 
 
-epochs = 10
-device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+def measure_target_rate(model, dataloader):
+    model.eval()
+    model.reset()
+    total, count = 0, 0
+    with torch.no_grad():
+        for X, _ in dataloader:
+            _, spk = model(X.to(device))
+            total = total + spk.sum(dim=0)
+            count += spk.shape[0]
+    return total / count
+
+
+device = torch.device("cpu")
 model = SNN_2L(96, 50, 2).to(device)
 model.reset()
 loss_fn = nn.MSELoss()
-optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
-final_r2 = None
+optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+frozen_r2, adaptive_r2 = 0.0, 0.0
 
 for step in range(epochs):
     train_loop(train_loader, model, loss_fn, optimizer)
-    final_r2 = test_loop(test_loader, model, loss_fn)
+    target_rate = measure_target_rate(model, train_loader)
+    frozen_r2 = test_loop(test_loader, model, loss_fn, train_loader, False)
+    adaptive_r2 = test_loop(test_loader, model, loss_fn, train_loader, True)
+
+    print(f"Frozen R^2: {frozen_r2:.4f}")
+    print(f"Adaptive R^2: {adaptive_r2:.4f}")
+
 
 torch.save(
     {
         "state_dict": model.state_dict(),
         "seed": args.seed,
         "epochs": epochs,
-        "val_r2": final_r2,
+        "frozen_r2": frozen_r2,
+        "adaptive_r2": adaptive_r2,
+        "gain": adaptive_r2 - frozen_r2,
         "config": vars(args),
     },
-    f"checkpoints/{int(args.prune)}{int(args.adaptive)}weights{args.seed}.pth",
+    f"checkpoints/{args.prune}weights{args.seed}.pth",
 )
