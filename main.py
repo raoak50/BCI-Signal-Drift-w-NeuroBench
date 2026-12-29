@@ -11,7 +11,7 @@ from torch import nn
 from torch.nn.utils import prune
 from torch.utils.data import DataLoader, Subset
 
-epochs = 10
+epochs = 1
 lr = 1e-3
 
 
@@ -32,11 +32,11 @@ args = parser.parse_args()
 set_seed(args.seed)
 
 
-dataset = PrimateReaching(
+dataset_train = PrimateReaching(
     file_path="./data/PrimateReaching",
     filename="indy_20160622_01",
     num_steps=1,
-    train_ratio=0.5,
+    train_ratio=0.75,
     biological_delay=0,
     spike_sorting=False,
     bin_width=0.004,
@@ -44,11 +44,39 @@ dataset = PrimateReaching(
     download=True,
 )
 
-train_set = Subset(dataset, dataset.ind_train)
-test_set = Subset(dataset, dataset.ind_test)
+dataset_test_2 = PrimateReaching(
+    file_path="./data/PrimateReaching",
+    filename="indy_20160630_01",
+    num_steps=1,
+    train_ratio=0,
+    biological_delay=0,
+    spike_sorting=False,
+    bin_width=0.004,
+    remove_segments_inactive=False,
+    download=True,
+)
+
+dataset_test_3 = PrimateReaching(
+    file_path="./data/PrimateReaching",
+    filename="indy_20170131_02",
+    num_steps=1,
+    train_ratio=0,
+    biological_delay=0,
+    spike_sorting=False,
+    bin_width=0.004,
+    remove_segments_inactive=False,
+    download=True,
+)
+
+train_set = Subset(dataset_train, dataset_train.ind_train)
+test_set_1 = Subset(dataset_train, dataset_train.ind_test)
+test_set_2 = Subset(dataset_test_2, dataset_test_2.ind_test)
+test_set_3 = Subset(dataset_test_3, dataset_test_3.ind_test)
 
 train_loader = DataLoader(train_set, batch_size=256, shuffle=False)
-test_loader = DataLoader(test_set, batch_size=256, shuffle=False)
+test_loader_1 = DataLoader(test_set_1, batch_size=256, shuffle=False)
+test_loader_2 = DataLoader(test_set_2, batch_size=256, shuffle=False)
+test_loader_3 = DataLoader(test_set_3, batch_size=256, shuffle=False)
 
 
 class SNN_2L(nn.Module):
@@ -165,13 +193,22 @@ frozen_r2, adaptive_r2 = 0.0, 0.0
 
 for step in range(epochs):
     train_loop(train_loader, model, loss_fn, optimizer)
-    target_rate = measure_target_rate(model, train_loader)
-    frozen_r2 = test_loop(test_loader, model, loss_fn, train_loader, False)
-    adaptive_r2 = test_loop(test_loader, model, loss_fn, train_loader, True)
+    r2_val = test_loop(test_loader_1, model, loss_fn, None, False)
 
-    print(f"Frozen R^2: {frozen_r2:.4f}")
-    print(f"Adaptive R^2: {adaptive_r2:.4f}")
+    print(f"R^2: {r2_val:.4f}")
 
+target_rate = measure_target_rate(model, train_loader)
+
+for name, loader in [
+    ("day 0", test_loader_1),
+    ("day 8", test_loader_2),
+    ("day 223", test_loader_3),
+]:
+    frozen_r2 = test_loop(loader, model, loss_fn, target_rate, False)
+    adaptive_r2 = test_loop(loader, model, loss_fn, target_rate, True)
+
+    print(f"Frozen R^2 {name}: {frozen_r2:.4f}")
+    print(f"Adaptive R^2 {name}: {adaptive_r2:.4f}")
 
 torch.save(
     {
